@@ -1,21 +1,15 @@
 import { api } from "./index";
 import { queueStore } from "./storage";
 
-// 대기 정보가 서버에 없다는 뜻으로 보는 응답 코드
-const QUEUE_GONE_STATUSES = [404, 410];
-
-export const isQueueGoneError = (error) => QUEUE_GONE_STATUSES.includes(error?.status);
-
 // 대기실 페이지와 서버 대기열 등록을 1:1로 묶는 모듈입니다.
-// - 대기실에 들어오면 POST /api/queue/enter로 등록합니다. reset이 true면 기존 순서를 버리고 맨 뒤로 갑니다.
-// - takeover가 true면 다른 브라우저의 대기를 취소하고 이 브라우저로 옮깁니다.
-// - 대기실을 벗어나면 DELETE /api/queue로 이탈합니다. 입장했거나 다른 탭, 브라우저로 대기가 넘어간 경우는 제외합니다.
+// - 대기실에 들어오면 POST /api/queue로 등록합니다. 서버는 항상 기존 순서를 버리고 맨 뒤로 등록합니다.
+// - 대기실을 벗어나면 DELETE /api/queue로 이탈합니다. 입장했거나 다른 탭으로 대기가 넘어간 경우는 제외합니다.
 // 이탈 요청은 한 틱 늦게 보냅니다. React StrictMode가 effect를 "실행, 정리, 재실행"할 때
 // 같은 세션을 재사용해서 등록/이탈 요청이 중복으로 나가지 않게 하기 위함입니다.
 let currentSession = null;
 
 // attemptKey: 화면에서 "다시 대기"할 때마다 바뀌는 값. 같은 시도일 때만 세션을 재사용합니다.
-export function enterQueueSession({ attemptKey = 0, takeover = false, reset = false } = {}) {
+export function enterQueueSession({ attemptKey = 0 } = {}) {
     const canReuse =
         currentSession?.leaveTimerId &&
         !currentSession.failed &&
@@ -37,7 +31,7 @@ export function enterQueueSession({ attemptKey = 0, takeover = false, reset = fa
         handedOver: false,
         failed: false,
     };
-    session.enterPromise = api.enterQueue({ takeover, reset }).then(
+    session.enterPromise = api.enterQueue().then(
         (queueStatus) => {
             queueStore.set({ enteredAtMillis: Date.now() });
             return queueStatus;
@@ -56,7 +50,7 @@ export function exitQueueSession(session) {
         if (currentSession === session) {
             currentSession = null;
         }
-        // 입장했거나 다른 탭, 브라우저가 대기를 가져간 경우 이탈 요청을 보내면 그쪽 대기가 지워집니다.
+        // 입장했으면 입장 권한을 지키기 위해, 다른 탭이 대기를 가져갔으면 그쪽 대기를 지우지 않기 위해 이탈 요청을 보내지 않습니다.
         if (session.admitted || session.handedOver) {
             return;
         }

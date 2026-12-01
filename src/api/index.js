@@ -1,35 +1,85 @@
 import { sendMockRequest } from "../mocks";
-import { tokenStore, admissionStore, browserStore } from "./storage";
+import { memberStore, admissionStore, tabStore } from "./storage";
 
-export { tokenStore, queueStore, admissionStore, ADMISSION_TTL_SECONDS } from "./storage";
+export { memberStore, queueStore, admissionStore } from "./storage";
 
-// 서버가 { code }로 알려주는 오류 종류. 현재 API 명세에는 code 필드가 없어 상태 코드로 대신 판단합니다 (BE와 확정 필요)
+// 서버가 실패 응답의 code로 알려주는 오류 종류 (백엔드의 ErrorCode, MemberErrorCode, QueueErrorCode, ReservationErrorCode)
 export const ErrorCode = {
-    // 같은 사람이 다른 브라우저에서 이미 대기 중이거나 예약 화면에 입장해 있음
-    QUEUE_IN_OTHER_BROWSER: "QUEUE_IN_OTHER_BROWSER",
-    // 다른 브라우저가 대기를 가져가서 이 브라우저의 대기, 입장 권한이 종료됨
-    QUEUE_TAKEN_OVER: "QUEUE_TAKEN_OVER",
+    CSRF_FORBIDDEN: "COMMON_403",
+    DUPLICATE_SESSION: "MEMBER_401_3",
+    ADMISSION_NOT_ADMITTED: "QUEUE_403_1",
+    ADMISSION_EXPIRED: "QUEUE_403_2",
+    QUEUE_NOT_IN_QUEUE: "QUEUE_404_1",
+    QUEUE_ALREADY_RESERVED: "QUEUE_409_2",
+    QUEUE_ANOTHER_TAB_ACTIVE: "QUEUE_409_3",
 };
 
+// 로그인 세션이 끝났을 때(401) 화면에 알리는 이벤트 이름. App이 듣고 로그인 화면으로 보냅니다.
+export const AUTH_EXPIRED_EVENT = "auth-expired";
+
 const DEFAULT_ERROR_MESSAGE = "요청을 처리하지 못했습니다. 다시 시도해주세요.";
-// 입장 토큰 오류 (API 명세): 410은 만료, 403은 없거나 유효하지 않음(다른 브라우저로 넘어간 경우 포함)
-const ADMISSION_EXPIRED_STATUS = 410;
-const ADMISSION_INVALID_STATUS = 403;
+const UNAUTHORIZED_STATUS = 401;
+const FORBIDDEN_STATUS = 403;
+const SAFE_METHODS = ["GET", "HEAD"];
+// 401이 와도 "세션 만료"로 보지 않는 요청 (로그인 실패는 화면에서 문구로 보여줍니다)
+const AUTH_ENTRY_PATHS = ["/api/auth/login", "/api/auth/csrf", "/api/members"];
+
+// CSRF 토큰은 세션에 묶여 있어서 로그인, 로그아웃으로 세션이 바뀌면 다시 받아야 합니다.
+let csrf = null;
+// 동시에 나간 요청들이 모두 401을 받아도 첫 번째 응답(가장 구체적인 code)만 화면에 알립니다.
+// 예: 다른 기기 로그인으로 끊기면 첫 응답은 MEMBER_401_3, 그 뒤는 COMMON_401입니다.
+let hasNotifiedAuthExpired = false;
+const resetCsrf = () => {
+    csrf = null;
+};
+
+// 실제 서버 또는 mock으로 요청을 보내고 { status, body }를 돌려줍니다.
+async function transport(path, { method, headers, body }) {
+    if (import.meta.env.VITE_USE_MOCK === "true") {
+        return sendMockRequest(path, method, body, headers);
+    }
+    const response = await fetch(`${import.meta.env.VITE_API_BASE_URL || ""}${path}`, {
+        method,
+        headers,
+        // 세션 쿠키를 함께 보내고 받습니다.
+        credentials: "include",
+        ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    // 204(로그아웃 등)나 JSON이 아닌 응답은 빈 객체로 다룹니다.
+    const responseBody = await response.json().catch(() => ({}));
+    return { status: response.status, body: responseBody };
+}
+
+async function getCsrf() {
+    if (!csrf) {
+        const { status, body } = await transport("/api/auth/csrf", { method: "GET", headers: {} });
+        if (status >= 400 || !body?.data?.token) {
+            throw Object.assign(new Error(body?.message || DEFAULT_ERROR_MESSAGE), { status });
+        }
+        csrf = body.data;
+    }
+    return csrf;
+}
 
 // 모든 API 요청이 거치는 함수입니다.
-// - 로그인 토큰: Authorization: Bearer <accessToken>
-// - 브라우저 ID: X-Browser-Id: <browserId> (동일 브라우저 + 동일 인물 판단용)
-// - 입장 토큰(requiresAdmission이 true인 요청만): X-Admission-Token: <admissionToken>
-// - 서버 응답은 { success, message, data } 형식이며, 성공하면 data만 돌려줍니다.
-// - 실패 시 서버의 { message }를 error.message로, { code }를 error.code로, HTTP 상태 코드를 error.status로 전달합니다.
-async function sendRequest(path, { method = "GET", body, requiresAdmission = false } = {}) {
-    const headers = {
-        "Content-Type": "application/json",
-        "X-Browser-Id": browserStore.getBrowserId(),
-    };
-    const accessToken = tokenStore.get();
-    if (accessToken) {
-        headers.Authorization = `Bearer ${accessToken}`;
+// - 로그인: 세션 쿠키(브라우저가 자동으로 보냄)
+// - CSRF: GET이 아닌 요청에 X-CSRF-TOKEN (GET /api/auth/csrf로 받은 값)
+// - 탭 ID(withTabId가 true인 요청만): X-Browser-Id. 대기열 API에서만 씁니다.
+// - 입장 토큰(requiresAdmission이 true인 요청만): X-Admission-Token
+// - 서버 응답은 { success, code, message, data } 형식이며, 성공하면 data만 돌려줍니다.
+// - 실패 시 서버의 message를 error.message로, code를 error.code로, HTTP 상태 코드를 error.status로 전달합니다.
+async function sendRequest(
+    path,
+    { method = "GET", body, withTabId = false, requiresAdmission = false } = {},
+    isRetry = false,
+) {
+    const headers = { "Content-Type": "application/json" };
+    if (!SAFE_METHODS.includes(method)) {
+        const { headerName, token } = await getCsrf();
+        headers[headerName] = token;
+    }
+    if (withTabId) {
+        headers["X-Browser-Id"] = tabStore.getTabId();
     }
     if (requiresAdmission) {
         const admission = admissionStore.get();
@@ -37,56 +87,75 @@ async function sendRequest(path, { method = "GET", body, requiresAdmission = fal
             headers["X-Admission-Token"] = admission.admissionToken;
         }
     }
-    if (import.meta.env.VITE_USE_MOCK === "true") {
-        const mockResponseBody = await sendMockRequest(path, method, body, headers);
-        return mockResponseBody.data;
+
+    const { status, body: responseBody } = await transport(path, { method, headers, body });
+    if (status < 400) {
+        return responseBody?.data;
     }
 
-    const response = await fetch(`${import.meta.env.VITE_API_BASE_URL || ""}${path}`, {
-        method,
-        headers,
-        ...(body ? { body: JSON.stringify(body) } : {}),
+    const error = Object.assign(new Error(responseBody?.message || DEFAULT_ERROR_MESSAGE), {
+        status,
+        code: responseBody?.code,
     });
-    const responseBody = await response.json().catch(() => ({}));
-    if (!response.ok) {
-        throw Object.assign(new Error(responseBody.message || DEFAULT_ERROR_MESSAGE), {
-            status: response.status,
-            code: responseBody.code,
-        });
+    // CSRF 토큰이 세션과 맞지 않으면(세션이 바뀐 경우 등) 한 번만 새로 받아서 다시 보냅니다.
+    if (status === FORBIDDEN_STATUS && error.code === ErrorCode.CSRF_FORBIDDEN && !isRetry) {
+        resetCsrf();
+        return sendRequest(path, { method, body, withTabId, requiresAdmission }, true);
     }
-    return responseBody.data;
+    // 로그인 세션이 끝났으면 저장된 로그인 표시를 지우고 화면에 알립니다.
+    if (status === UNAUTHORIZED_STATUS && !AUTH_ENTRY_PATHS.includes(path)) {
+        memberStore.clear();
+        resetCsrf();
+        if (!hasNotifiedAuthExpired) {
+            hasNotifiedAuthExpired = true;
+            window.dispatchEvent(
+                new CustomEvent(AUTH_EXPIRED_EVENT, { detail: { code: error.code } }),
+            );
+        }
+    }
+    throw error;
 }
 
-const CONFLICT_STATUS = 409;
-
-export const isAdmissionExpiredError = (error) => error?.status === ADMISSION_EXPIRED_STATUS;
-export const isAdmissionInvalidError = (error) => error?.status === ADMISSION_INVALID_STATUS;
-// 대기열 진입의 409는 "다른 브라우저에서 대기 중" 또는 "이미 예약 있음"입니다.
-// code가 오면 그것으로 구분하고, code가 없으면 다른 브라우저로 보고 이동 확인을 띄웁니다.
-export const isQueueInOtherBrowserError = (error) =>
-    error?.code === ErrorCode.QUEUE_IN_OTHER_BROWSER ||
-    (error?.status === CONFLICT_STATUS && !error?.code);
-// 대기 상태 조회의 409는 "다른 브라우저로 대기열이 이전됨" 하나뿐이라 상태 코드로 판단합니다.
-export const isQueueMovedOnStatusError = (error) =>
-    error?.code === ErrorCode.QUEUE_TAKEN_OVER || error?.status === CONFLICT_STATUS;
-// 예약 화면 API는 다른 브라우저로 넘어가면 현재 명세상 403(유효하지 않은 토큰)을 줍니다.
-// BE가 code를 주는 경우에만 "다른 브라우저" 안내를 따로 보여줍니다.
-export const isQueueTakenOverError = (error) => error?.code === ErrorCode.QUEUE_TAKEN_OVER;
+// 입장 토큰 오류: 둘 다 403이라 code로 구분합니다.
+export const isAdmissionExpiredError = (error) => error?.code === ErrorCode.ADMISSION_EXPIRED;
+export const isAdmissionInvalidError = (error) => error?.code === ErrorCode.ADMISSION_NOT_ADMITTED;
+// 대기열 진입, 예약 확정: 이미 확정된 예약이 있음 (1인 1예약)
+export const isAlreadyReservedError = (error) => error?.code === ErrorCode.QUEUE_ALREADY_RESERVED;
+// 대기 상태 조회: 같은 회원이 다른 탭에서 대기를 시작해 이 탭의 대기가 끝남
+export const isAnotherTabActiveError = (error) =>
+    error?.code === ErrorCode.QUEUE_ANOTHER_TAB_ACTIVE;
+// 대기 상태 조회: 서버에 대기 기록이 없거나(만료, 정리됨) 입장 토큰이 만료됨
+export const isQueueGoneError = (error) =>
+    error?.code === ErrorCode.QUEUE_NOT_IN_QUEUE || error?.code === ErrorCode.ADMISSION_EXPIRED;
 
 export const api = {
-    // 인증
+    // 인증 (세션 쿠키)
     signup: ({ username, password }) =>
-        sendRequest("/api/auth/signup", { method: "POST", body: { username, password } }),
-    login: ({ username, password }) =>
-        sendRequest("/api/auth/login", { method: "POST", body: { username, password } }),
+        sendRequest("/api/members", { method: "POST", body: { username, password } }),
+    login: async ({ username, password }) => {
+        const member = await sendRequest("/api/auth/login", {
+            method: "POST",
+            body: { username, password },
+        });
+        // 로그인하면 세션이 바뀌어 CSRF 토큰도 새로 받아야 합니다.
+        resetCsrf();
+        hasNotifiedAuthExpired = false;
+        memberStore.set(member);
+        return member;
+    },
+    logout: async () => {
+        try {
+            await sendRequest("/api/auth/logout", { method: "POST" });
+        } finally {
+            resetCsrf();
+            memberStore.clear();
+        }
+    },
 
-    // 대기열 (로그인 토큰 + 브라우저 ID로 식별)
-    // takeover: 다른 브라우저의 대기를 취소하고 이 브라우저로 옮김
-    // reset: 기존 순서를 버리고 맨 뒤로 다시 등록 (false면 서버가 기존 순서를 유지)
-    enterQueue: ({ takeover = false, reset = false } = {}) =>
-        sendRequest("/api/queue/enter", { method: "POST", body: { takeover, reset } }),
-    getQueueStatus: () => sendRequest("/api/queue/status"),
-    leaveQueue: () => sendRequest("/api/queue", { method: "DELETE" }),
+    // 대기열 (세션 + 탭 ID로 식별). 진입하면 항상 맨 뒤로 등록됩니다.
+    enterQueue: () => sendRequest("/api/queue", { method: "POST", withTabId: true }),
+    getQueueStatus: () => sendRequest("/api/queue", { withTabId: true }),
+    leaveQueue: () => sendRequest("/api/queue", { method: "DELETE", withTabId: true }),
 
     // 예약 시간대 (입장 토큰 필요). 목록은 data 안의 키(dates, slots)에 있습니다.
     getAvailableDates: () =>
@@ -105,5 +174,5 @@ export const api = {
         }),
     getMyReservations: () => sendRequest("/api/reservations/me").then((data) => data.reservations),
     cancelReservation: (reservationId) =>
-        sendRequest(`/api/reservations/${reservationId}/cancel`, { method: "PATCH" }),
+        sendRequest(`/api/reservations/${reservationId}`, { method: "DELETE" }),
 };

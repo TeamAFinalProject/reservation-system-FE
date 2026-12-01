@@ -5,10 +5,11 @@ import {
     api,
     admissionStore,
     queueStore,
-    isQueueInOtherBrowserError,
-    isQueueMovedOnStatusError,
+    isAlreadyReservedError,
+    isAnotherTabActiveError,
+    isQueueGoneError,
 } from "../api";
-import { enterQueueSession, exitQueueSession, isQueueGoneError } from "../api/queueSession";
+import { enterQueueSession, exitQueueSession } from "../api/queueSession";
 import { announceQueueStarted, subscribeOtherTabQueueStarted } from "../api/tabChannel";
 import { Modal } from "../components/UI";
 import { EVENT } from "../event";
@@ -18,29 +19,13 @@ const POLLING_INTERVAL_MILLIS = 3000;
 // 대기실 화면 상태
 const PageState = {
     WAITING: "WAITING",
-    // 같은 사람이 다른 브라우저에서 대기 중: 이 브라우저로 옮길지 확인
-    IN_OTHER_BROWSER: "IN_OTHER_BROWSER",
-    // 같은 브라우저의 다른 탭이 대기를 시작해서 이 탭의 대기가 끝남
+    // 같은 회원이 다른 탭에서 대기를 시작해서 이 탭의 대기가 끝남
     ENDED_BY_OTHER_TAB: "ENDED_BY_OTHER_TAB",
-    // 다른 브라우저가 대기를 가져가서 이 창의 대기가 끝남
-    ENDED_BY_OTHER_BROWSER: "ENDED_BY_OTHER_BROWSER",
-    // 서버에 대기 정보가 없음 (만료, 삭제)
+    // 서버에 대기 정보가 없음 (만료, 정리됨)
     QUEUE_GONE: "QUEUE_GONE",
     // 1인 1예약: 이미 확정된 예약이 있어 대기열에 들어갈 수 없음
     ALREADY_RESERVED: "ALREADY_RESERVED",
 };
-
-// 대기열 진입 409는 "다른 브라우저에서 대기 중"과 "이미 예약 있음"이 같은 상태 코드로 옵니다.
-// 명세에 구분 필드가 없어 내 예약을 조회해서 확정된 예약이 있는지로 구분합니다.
-async function findHasConfirmedReservation() {
-    try {
-        const reservations = await api.getMyReservations();
-        return reservations.some((reservation) => reservation.status === "CONFIRMED");
-    } catch (error) {
-        console.warn("기존 예약을 확인하지 못해 다른 브라우저 대기로 안내합니다.", error);
-        return false;
-    }
-}
 
 function QueueNotice({ icon, title, description, actionLabel, onAction }) {
     return (
@@ -63,8 +48,8 @@ export default function Waiting() {
     const [pageState, setPageState] = useState(PageState.WAITING);
     const [queueStatus, setQueueStatus] = useState(null);
     const [errorMessage, setErrorMessage] = useState("");
-    // 대기 시도 정보. 바뀔 때마다 대기열에 새로 등록합니다.
-    const [attempt, setAttempt] = useState({ count: 0, takeover: false });
+    // 대기 시도 횟수. 바뀔 때마다 대기열에 새로 등록합니다.
+    const [attemptCount, setAttemptCount] = useState(0);
     const [isLeaveModalOpen, setIsLeaveModalOpen] = useState(false);
     // 이 탭에 대기 기록이 남아 있다면 새로고침으로 다시 들어온 것입니다. 이때는 맨 뒤로 다시 등록됩니다.
     const [isRejoined] = useState(() => queueStore.get() !== null);
@@ -84,17 +69,13 @@ export default function Waiting() {
         }
         // 같은 브라우저의 다른 탭에 대기를 시작했다고 알립니다. 그 탭의 대기는 끝나고 이 탭만 남습니다.
         announceQueueStarted();
-        // 대기실에 들어올 때마다 맨 뒤로 다시 등록합니다 (새로고침, 새 탭, 화면의 "다시 대기" 모두).
-        const session = enterQueueSession({
-            attemptKey: attempt.count,
-            takeover: attempt.takeover,
-            reset: true,
-        });
+        // 대기실에 들어올 때마다 서버가 맨 뒤로 다시 등록합니다 (새로고침, 새 탭, 화면의 "다시 대기" 모두).
+        const session = enterQueueSession({ attemptKey: attemptCount });
         let isActive = true;
         let isPolling = false;
         let pollingTimerId;
 
-        // 다른 탭, 브라우저로 대기가 넘어간 경우: 조회를 멈추고, 화면을 떠나도 이탈 요청을 보내지 않습니다.
+        // 다른 탭으로 대기가 넘어간 경우: 조회를 멈추고, 화면을 떠나도 이탈 요청을 보내지 않습니다.
         const endByHandOver = (nextPageState) => {
             session.handedOver = true;
             clearInterval(pollingTimerId);
@@ -138,8 +119,8 @@ export default function Waiting() {
                 if (!isActive) {
                     return;
                 }
-                if (isQueueMovedOnStatusError(error)) {
-                    endByHandOver(PageState.ENDED_BY_OTHER_BROWSER);
+                if (isAnotherTabActiveError(error)) {
+                    endByHandOver(PageState.ENDED_BY_OTHER_TAB);
                 } else if (isQueueGoneError(error)) {
                     clearInterval(pollingTimerId);
                     setPageState(PageState.QUEUE_GONE);
@@ -163,22 +144,14 @@ export default function Waiting() {
                 setQueueStatus(enteredStatus);
                 pollingTimerId = setInterval(pollQueueStatus, POLLING_INTERVAL_MILLIS);
             })
-            .catch(async (error) => {
+            .catch((error) => {
                 if (!isActive) {
                     return;
                 }
-                // 옮기기(takeover)를 했는데도 409면 다른 이유이므로 서버 문구를 보여줍니다.
-                if (!isQueueInOtherBrowserError(error) || attempt.takeover) {
+                if (isAlreadyReservedError(error)) {
+                    setPageState(PageState.ALREADY_RESERVED);
+                } else {
                     setErrorMessage(error.message);
-                    return;
-                }
-                const hasConfirmedReservation = await findHasConfirmedReservation();
-                if (isActive) {
-                    setPageState(
-                        hasConfirmedReservation
-                            ? PageState.ALREADY_RESERVED
-                            : PageState.IN_OTHER_BROWSER,
-                    );
                 }
             });
 
@@ -188,7 +161,7 @@ export default function Waiting() {
             unsubscribeOtherTab();
             exitQueueSession(session);
         };
-    }, [attempt, hasValidAdmission, navigate]);
+    }, [attemptCount, hasValidAdmission, navigate]);
 
     const isWaiting = pageState === PageState.WAITING;
 
@@ -205,38 +178,21 @@ export default function Waiting() {
         return () => window.removeEventListener("beforeunload", warnBeforeUnload);
     }, [isWaiting]);
 
-    // takeover가 true면 다른 브라우저의 대기를 취소하고 이 브라우저에서 새로 대기합니다.
-    const startNewAttempt = ({ takeover = false } = {}) => {
+    const startNewAttempt = () => {
         setQueueStatus(null);
         setErrorMessage("");
         setPageState(PageState.WAITING);
-        setAttempt((previousAttempt) => ({ count: previousAttempt.count + 1, takeover }));
+        setAttemptCount((previousCount) => previousCount + 1);
     };
 
     const aheadCount = queueStatus?.aheadCount;
 
     const noticeByPageState = {
-        [PageState.IN_OTHER_BROWSER]: {
-            icon: <MonitorSmartphone size={38} />,
-            title: "다른 브라우저에서 대기 중이에요.",
-            description:
-                "이 브라우저에서 새로 대기하면 기존 대기는 취소되고 대기열 맨 뒤에서 시작해요.",
-            actionLabel: "이 브라우저에서 새로 대기",
-            onAction: () => startNewAttempt({ takeover: true }),
-        },
         [PageState.ENDED_BY_OTHER_TAB]: {
             icon: <MonitorSmartphone size={38} />,
             title: "다른 탭에서 대기를 시작했어요.",
-            description:
-                "같은 브라우저에서는 대기를 하나만 유지해요. 이 탭에서 다시 대기하면 맨 뒤에서 시작해요.",
+            description: "대기는 한 탭에서만 유지해요. 이 탭에서 다시 대기하면 맨 뒤에서 시작해요.",
             actionLabel: "이 탭에서 다시 대기",
-            onAction: () => startNewAttempt(),
-        },
-        [PageState.ENDED_BY_OTHER_BROWSER]: {
-            icon: <MonitorSmartphone size={38} />,
-            title: "다른 브라우저에서 대기를 시작했어요.",
-            description: "이 창의 대기는 종료되었어요. 대기는 한 브라우저에서만 할 수 있어요.",
-            actionLabel: "이 브라우저에서 다시 대기",
             onAction: () => startNewAttempt(),
         },
         [PageState.QUEUE_GONE]: {
@@ -277,7 +233,7 @@ export default function Waiting() {
                 <p className="eyebrow">WAITING ROOM</p>
                 <h1>{EVENT.title} 대기실</h1>
                 <p className="muted">순서대로 예약 화면에 입장합니다. 이 화면을 유지해주세요.</p>
-                {isRejoined && attempt.count === 0 && isWaiting && (
+                {isRejoined && attemptCount === 0 && isWaiting && (
                     <p className="success-note" role="status">
                         새로고침하여 대기열 맨 뒤로 다시 등록되었어요.
                     </p>
@@ -320,8 +276,8 @@ export default function Waiting() {
                         <b>새로고침하면 대기열 맨 뒤로 이동</b>합니다.
                     </li>
                     <li>
-                        대기는 <b>한 브라우저, 한 탭</b>에서만 유지됩니다. 다른 탭이나 브라우저에서
-                        대기를 시작하면 이 창의 대기는 종료돼요.
+                        대기는 <b>한 탭</b>에서만 유지됩니다. 다른 탭에서 대기를 시작하면 이 탭의
+                        대기는 종료돼요.
                     </li>
                     <li>대기를 취소하거나 이 화면을 벗어나면 대기가 취소됩니다.</li>
                 </ul>

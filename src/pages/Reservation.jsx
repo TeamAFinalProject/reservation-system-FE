@@ -1,21 +1,12 @@
 import { useRef, useState } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
-import {
-    ArrowLeft,
-    ArrowRight,
-    Check,
-    CalendarDays,
-    MapPin,
-    Clock3,
-    TimerOff,
-    MonitorSmartphone,
-} from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, CalendarDays, MapPin, Clock3, TimerOff } from "lucide-react";
 import {
     api,
     admissionStore,
     isAdmissionExpiredError,
     isAdmissionInvalidError,
-    isQueueTakenOverError,
+    isAlreadyReservedError,
 } from "../api";
 import { useResource } from "../hooks/useResource";
 import { useCountdown } from "../hooks/useCountdown";
@@ -36,8 +27,8 @@ function getSlotStatusLabel(slot) {
     return slot.isAvailable ? "예약 가능" : "예약 마감";
 }
 
-// isInvalidated: 서버가 403(입장 토큰이 없거나 유효하지 않음)을 준 경우.
-// 다른 브라우저로 넘어간 경우와 시간이 지난 경우를 서버 응답만으로 구분할 수 없어 두 이유를 함께 안내합니다.
+// isInvalidated: 서버가 QUEUE_403_1(입장 토큰이 없거나 유효하지 않음)을 준 경우.
+// 다른 탭에서 대기를 다시 시작하면 서버가 기존 입장 토큰을 회수해서 이 응답이 옵니다.
 function AdmissionExpired({ isInvalidated = false }) {
     const navigate = useNavigate();
     const requeue = () => {
@@ -51,7 +42,7 @@ function AdmissionExpired({ isInvalidated = false }) {
                 <h2>{isInvalidated ? "입장 권한이 종료되었어요." : "입장 시간이 만료되었어요."}</h2>
                 <p className="muted">
                     {isInvalidated
-                        ? "다른 브라우저에서 대기를 시작했거나 입장 시간이 지났어요."
+                        ? "다른 탭에서 대기를 다시 시작했거나 입장 권한이 회수되었어요."
                         : "제한 시간 안에 예약을 확정하지 않아 입장 권한이 만료되었습니다."}
                     <br />
                     예약하려면 대기열에 다시 등록해주세요.
@@ -62,32 +53,6 @@ function AdmissionExpired({ isInvalidated = false }) {
                 <Link className="text-link" to="/">
                     처음으로
                 </Link>
-            </div>
-        </main>
-    );
-}
-
-// 다른 브라우저가 대기를 가져가서 이 창의 입장 권한이 종료된 경우
-function AdmissionTakenOver() {
-    const navigate = useNavigate();
-    const leaveTo = (path) => {
-        admissionStore.clear();
-        navigate(path);
-    };
-    return (
-        <main className="container narrow">
-            <div className="state">
-                <MonitorSmartphone size={38} />
-                <h2>다른 브라우저에서 대기를 시작했어요.</h2>
-                <p className="muted">
-                    이 창의 예약 권한은 종료되었어요. 대기와 예약은 한 브라우저에서만 할 수 있어요.
-                </p>
-                <button className="button" onClick={() => leaveTo("/queue")}>
-                    이 브라우저에서 다시 대기
-                </button>
-                <button className="text-link" onClick={() => leaveTo("/")}>
-                    처음으로
-                </button>
             </div>
         </main>
     );
@@ -131,7 +96,6 @@ export default function Reservation() {
     const isSubmittingRef = useRef(false);
     const [errorMessage, setErrorMessage] = useState("");
     const [, forceRender] = useState(0);
-    const [isTakenOverOnCreate, setIsTakenOverOnCreate] = useState(false);
     const [isInvalidatedOnCreate, setIsInvalidatedOnCreate] = useState(false);
 
     const admission = admissionStore.get();
@@ -151,24 +115,16 @@ export default function Reservation() {
         [selectedDate],
     );
 
-    // 입장 권한 만료: 타이머가 0이 되었거나, 날짜, 시간대 조회 또는 예약 확정에서 서버가 410을 준 경우
+    // 입장 권한 만료: 타이머가 0이 되었거나, 날짜, 시간대 조회 또는 예약 확정에서 서버가 QUEUE_403_2를 준 경우
     const isExpiredByServer = [datesResource, slotsResource].some((resource) =>
-        isAdmissionExpiredError({ status: resource.errorStatus }),
+        isAdmissionExpiredError({ code: resource.errorCode }),
     );
-    // 입장 권한 종료: 서버가 403(유효하지 않은 토큰)을 준 경우
+    // 입장 권한 종료: 서버가 QUEUE_403_1(없거나 유효하지 않은 토큰)을 준 경우
     const isInvalidatedByServer =
         isInvalidatedOnCreate ||
         [datesResource, slotsResource].some((resource) =>
-            isAdmissionInvalidError({ status: resource.errorStatus }),
+            isAdmissionInvalidError({ code: resource.errorCode }),
         );
-    const isTakenOver =
-        isTakenOverOnCreate ||
-        [myReservationsResource, datesResource, slotsResource].some((resource) =>
-            isQueueTakenOverError({ code: resource.errorCode }),
-        );
-    if (hasAdmission && isTakenOver) {
-        return <AdmissionTakenOver />;
-    }
     if (hasAdmission && isInvalidatedByServer) {
         return <AdmissionExpired isInvalidated />;
     }
@@ -218,12 +174,13 @@ export default function Reservation() {
             admissionStore.clear();
             navigate("/reservation/complete", { state: { reservation }, replace: true });
         } catch (error) {
-            if (isQueueTakenOverError(error)) {
-                setIsTakenOverOnCreate(true);
-            } else if (isAdmissionInvalidError(error)) {
+            if (isAdmissionInvalidError(error)) {
                 setIsInvalidatedOnCreate(true);
             } else if (isAdmissionExpiredError(error)) {
                 markAdmissionExpired();
+            } else if (isAlreadyReservedError(error)) {
+                // 다른 탭에서 먼저 예약한 경우: 내 예약을 다시 불러와 기존 예약 안내 화면을 보여줍니다.
+                myReservationsResource.reload();
             } else {
                 setErrorMessage(error.message);
                 setSelectedSlot(null);
