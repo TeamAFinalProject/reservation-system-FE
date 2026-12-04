@@ -6,9 +6,13 @@ import { announceQueueStarted } from "./tabChannel";
 // - 대기실에 들어오면 POST /api/queue로 등록합니다. 서버는 항상 기존 순서를 버리고 맨 뒤로 등록합니다.
 // - 등록에 성공한 뒤에만 같은 브라우저의 다른 탭에 알립니다. 등록이 실패하면 기존 탭의 대기는 그대로 둡니다.
 // - 대기실을 벗어나면 DELETE /api/queue로 이탈합니다. 입장했거나 다른 탭으로 대기가 넘어간 경우는 제외합니다.
+// - 이탈 요청이 끝나기 전에 다시 등록하면, 늦게 처리된 이탈이 새 등록을 지울 수 있습니다.
+//   그래서 등록은 진행 중인 이탈 요청이 끝난 뒤에 보냅니다.
 // 이탈 요청은 한 틱 늦게 보냅니다. React StrictMode가 effect를 "실행, 정리, 재실행"할 때
 // 같은 세션을 재사용해서 등록/이탈 요청이 중복으로 나가지 않게 하기 위함입니다.
 let currentSession = null;
+// 진행 중인 이탈 요청. 실패해도 등록을 막지 않도록 항상 성공으로 끝나는 Promise입니다.
+let pendingLeave = Promise.resolve();
 
 // attemptKey: 화면에서 "다시 대기"할 때마다 바뀌는 값. 같은 시도일 때만 세션을 재사용합니다.
 export function enterQueueSession({ attemptKey = 0 } = {}) {
@@ -33,18 +37,20 @@ export function enterQueueSession({ attemptKey = 0 } = {}) {
         handedOver: false,
         failed: false,
     };
-    session.enterPromise = api.enterQueue().then(
-        (queueStatus) => {
-            queueStore.set({ enteredAtMillis: Date.now() });
-            // 서버에서 대기가 이 탭으로 넘어왔으므로 기존 탭에 대기를 끝내라고 알립니다.
-            announceQueueStarted();
-            return queueStatus;
-        },
-        (error) => {
-            session.failed = true;
-            throw error;
-        },
-    );
+    session.enterPromise = pendingLeave
+        .then(() => api.enterQueue())
+        .then(
+            (queueStatus) => {
+                queueStore.set({ enteredAtMillis: Date.now() });
+                // 서버에서 대기가 이 탭으로 넘어왔으므로 기존 탭에 대기를 끝내라고 알립니다.
+                announceQueueStarted();
+                return queueStatus;
+            },
+            (error) => {
+                session.failed = true;
+                throw error;
+            },
+        );
     currentSession = session;
     return session;
 }
@@ -62,7 +68,7 @@ export function exitQueueSession(session) {
         if (session.failed) {
             return;
         }
-        session.enterPromise
+        pendingLeave = session.enterPromise
             .then(() => api.leaveQueue())
             .catch((error) => {
                 // 이미 만료된 대기열 등 이탈 실패는 화면 동작에 영향이 없어 기록만 남깁니다.
