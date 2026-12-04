@@ -1,10 +1,14 @@
 import { useRef, useState } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import { ArrowRight } from "lucide-react";
-import { api, tokenStore } from "../api";
+import { api, ErrorCode } from "../api";
 import { Logo } from "../components/UI";
 
 const PASSWORD_MIN_LENGTH = 8;
+// 서버 규칙: 비밀번호는 UTF-8 기준 최대 72바이트
+const PASSWORD_MAX_LENGTH = 72;
+// 서버 규칙: 아이디는 영문, 숫자, 밑줄(_) 4~50자
+const USERNAME_PATTERN = "[A-Za-z0-9_]{4,50}";
 const USERNAME_MAX_LENGTH = 50;
 
 export default function Auth({ isSignup = false }) {
@@ -33,8 +37,7 @@ export default function Auth({ isSignup = false }) {
                 await api.signup(credentials);
                 navigate("/login", { state: { signedUp: true } });
             } else {
-                const loginResponse = await api.login(credentials);
-                tokenStore.set(loginResponse.accessToken);
+                await api.login(credentials);
                 navigate("/");
             }
         } catch (error) {
@@ -82,14 +85,23 @@ export default function Auth({ isSignup = false }) {
                             회원가입이 완료되었어요. 로그인해주세요.
                         </p>
                     )}
+                    {!isSignup && location.state?.sessionExpired && (
+                        <p className="error" role="alert">
+                            {location.state.code === ErrorCode.DUPLICATE_SESSION
+                                ? "다른 기기에서 로그인되어 로그아웃되었어요. 다시 로그인해주세요."
+                                : "로그인이 만료되었어요. 다시 로그인해주세요."}
+                        </p>
+                    )}
                     <form onSubmit={submitAuthForm}>
                         <label>
                             아이디
                             <input
                                 name="username"
                                 autoComplete="username"
-                                placeholder="아이디를 입력해주세요"
+                                placeholder="영문, 숫자, _ 4~50자"
                                 required
+                                pattern={USERNAME_PATTERN}
+                                title="영문, 숫자, 밑줄(_)로 4~50자"
                                 maxLength={USERNAME_MAX_LENGTH}
                             />
                         </label>
@@ -99,6 +111,7 @@ export default function Auth({ isSignup = false }) {
                                 name="password"
                                 type="password"
                                 minLength={PASSWORD_MIN_LENGTH}
+                                maxLength={PASSWORD_MAX_LENGTH}
                                 autoComplete={isSignup ? "new-password" : "current-password"}
                                 placeholder="8자 이상 입력해주세요"
                                 required
@@ -111,6 +124,7 @@ export default function Auth({ isSignup = false }) {
                                     name="passwordConfirm"
                                     type="password"
                                     minLength={PASSWORD_MIN_LENGTH}
+                                    maxLength={PASSWORD_MAX_LENGTH}
                                     autoComplete="new-password"
                                     placeholder="비밀번호를 다시 입력해주세요"
                                     required
@@ -129,7 +143,8 @@ export default function Auth({ isSignup = false }) {
                     </form>
                     {!isSignup && import.meta.env.VITE_USE_MOCK === "true" && (
                         <p className="mock-note">
-                            아무 아이디와 8자 이상 비밀번호로 로그인해 체험할 수 있어요.
+                            처음 쓰는 아이디(영문, 숫자 4자 이상)와 8자 이상 비밀번호로 로그인하면
+                            바로 체험할 수 있어요.
                         </p>
                     )}
                     <p className="auth-switch">
