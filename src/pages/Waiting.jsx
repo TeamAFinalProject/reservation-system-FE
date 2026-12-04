@@ -10,7 +10,7 @@ import {
     isQueueGoneError,
 } from "../api";
 import { enterQueueSession, exitQueueSession } from "../api/queueSession";
-import { announceQueueStarted, subscribeOtherTabQueueStarted } from "../api/tabChannel";
+import { subscribeOtherTabQueueStarted } from "../api/tabChannel";
 import { Modal } from "../components/UI";
 import { EVENT } from "../event";
 
@@ -67,9 +67,8 @@ export default function Waiting() {
         if (hasValidAdmission) {
             return;
         }
-        // 같은 브라우저의 다른 탭에 대기를 시작했다고 알립니다. 그 탭의 대기는 끝나고 이 탭만 남습니다.
-        announceQueueStarted();
         // 대기실에 들어올 때마다 서버가 맨 뒤로 다시 등록합니다 (새로고침, 새 탭, 화면의 "다시 대기" 모두).
+        // 등록에 성공하면 같은 브라우저의 다른 탭에 알려 그 탭의 대기를 끝냅니다 (queueSession.js).
         const session = enterQueueSession({ attemptKey: attemptCount });
         let isActive = true;
         let isPolling = false;

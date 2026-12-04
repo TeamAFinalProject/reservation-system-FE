@@ -38,7 +38,9 @@ VITE_ADMISSION_TTL_SECONDS=300               # mock의 입장 토큰 유효 시�
 
 ### 배포
 
-- SPA 경로(`/queue`, `/reservation` 등)로 바로 접근하거나 새로고침해도 `index.html`이 응답되도록 설정해야 합니다. CloudFront라면 403/404 에러 응답을 `/index.html`(200)로 지정하세요.
+- SPA 경로(`/queue`, `/reservation` 등)로 바로 접근하거나 새로고침해도 `index.html`이 응답되도록 설정해야 합니다. 이 설정은 화면 경로에만 적용하고 `/api/*`에는 적용하지 않습니다.
+    - CloudFront의 에러 응답 설정(403/404를 `/index.html`로)은 배포 전체에 적용되어 백엔드의 403, 404까지 `index.html`(200)로 바뀝니다. 그러면 프론트가 오류 응답을 받지 못해 만료, 로그인 이동 같은 안내를 보여줄 수 없으므로 쓰지 않습니다.
+    - 대신 화면을 내려주는 기본 동작(default behavior)에만 CloudFront Function을 연결해, 확장자가 없는 경로를 `/index.html`로 바꿉니다. `/api/*` 동작에는 연결하지 않습니다.
 - 로그인은 세션 쿠키 방식이라 프론트와 API를 같은 CloudFront 도메인에서 경로(`/api/*`)로 나누는 것을 전제로 합니다. 도메인이 다르면 백엔드 `CORS_ALLOWED_ORIGINS`에 프론트 주소를 넣어야 하고, 쿠키의 SameSite 설정도 다시 봐야 합니다.
 
 ## 화면 흐름

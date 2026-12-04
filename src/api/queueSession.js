@@ -1,8 +1,10 @@
 import { api } from "./index";
 import { queueStore } from "./storage";
+import { announceQueueStarted } from "./tabChannel";
 
 // 대기실 페이지와 서버 대기열 등록을 1:1로 묶는 모듈입니다.
 // - 대기실에 들어오면 POST /api/queue로 등록합니다. 서버는 항상 기존 순서를 버리고 맨 뒤로 등록합니다.
+// - 등록에 성공한 뒤에만 같은 브라우저의 다른 탭에 알립니다. 등록이 실패하면 기존 탭의 대기는 그대로 둡니다.
 // - 대기실을 벗어나면 DELETE /api/queue로 이탈합니다. 입장했거나 다른 탭으로 대기가 넘어간 경우는 제외합니다.
 // 이탈 요청은 한 틱 늦게 보냅니다. React StrictMode가 effect를 "실행, 정리, 재실행"할 때
 // 같은 세션을 재사용해서 등록/이탈 요청이 중복으로 나가지 않게 하기 위함입니다.
@@ -34,6 +36,8 @@ export function enterQueueSession({ attemptKey = 0 } = {}) {
     session.enterPromise = api.enterQueue().then(
         (queueStatus) => {
             queueStore.set({ enteredAtMillis: Date.now() });
+            // 서버에서 대기가 이 탭으로 넘어왔으므로 기존 탭에 대기를 끝내라고 알립니다.
+            announceQueueStarted();
             return queueStatus;
         },
         (error) => {
