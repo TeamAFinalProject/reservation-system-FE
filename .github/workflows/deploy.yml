@@ -1,0 +1,81 @@
+name: Frontend CI and deploy
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+        env:
+          VITE_USE_MOCK: 'false'
+          VITE_API_BASE_URL: ''
+      - name: Verify production output
+        run: |
+          test -s dist/index.html
+          test -d dist/assets
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
+        with:
+          name: frontend-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BUCKET: teama-booking-mvp-frontend-109729968560
+      DISTRIBUTION_ID: EPHAVWFYYS0AS
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: frontend-dist
+          path: dist
+      - name: Authenticate with AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-2
+          allowed-account-ids: '109729968560'
+          role-session-name: frontend-${{ github.run_id }}
+      - name: Publish assets before switching the entry point
+        run: |
+          # Keep previous bundles available to already-open tabs.
+          aws s3 sync dist/assets/ "s3://$BUCKET/assets/" \
+            --cache-control 'public,max-age=31536000,immutable' --only-show-errors
+          aws s3 cp dist/ "s3://$BUCKET/" --recursive \
+            --exclude 'assets/*' --exclude 'index.html' \
+            --cache-control 'no-cache' --only-show-errors
+          aws s3 cp dist/index.html "s3://$BUCKET/index.html" \
+            --cache-control 'no-cache' --only-show-errors
+      - name: Invalidate the CloudFront entry point
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION_ID" --paths '/' '/index.html'
