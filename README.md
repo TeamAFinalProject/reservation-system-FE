@@ -2,6 +2,8 @@
 
 대기열 기반 팝업스토어 예약 서비스의 프론트엔드입니다. 예약 오픈 시점에 몰리는 사용자를 대기실에 세우고, 차례가 된 사용자만 입장 토큰을 받아 예약 API에 접근합니다.
 
+[popupday 예약 사이트 바로가기](https://d1bocbc1l12vyx.cloudfront.net/)
+
 - Vite + React 19 (JavaScript), React Router 7, Tailwind 4 (스타일은 대부분 `src/index.css`)
 - 이벤트는 하나입니다. ERD에 이벤트 테이블이 없으므로 이벤트 안내 정보는 `src/event.js`에 고정값으로 둡니다.
 
